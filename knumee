@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+# Windows Malware/Spyware Scanner
+# Save as scan_windows.py and run with: python scan_windows.py
+# Optional: create a "rules" folder and put YARA rules (*.yar, *.yara) inside.
+
+import os
+import sys
+import re
+import json
+import math
+import time
+import hashlib
+from datetime import datetime
+from pathlib import Path
+
+# Optional dependencies are handled gracefully
+try:
+    import yara  # pip install yara-python
+except Exception:
+    yara = None
+
+try:
+    import pefile  # pip install pefile
+except Exception:
+    pefile = None
+
+try:
+    import psutil  # pip install psutil
+except Exception:
+    psutil = None
+
+# Windows registry for autoruns
+try:
+    import winreg
+except Exception:
+    winreg = None
+
+# ------------- Configuration -------------
+SCAN_ROOTS = [
+    str(Path.home()),
+    r"C:\Windows\Temp",
+    r"C:\ProgramData",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)",
+]
+EXCLUDE_DIRS = {
+    r"C:\Windows\WinSxS",
+    r"C:\Windows\System32\DriverStore\FileRepository",
+}
+MAX_FILE_SIZE_MB = 100  # skip huge files unless explicitly suspicious
+YARA_RULES_DIR = "rules"  # put your *.yar files here
+REPORT_PATH = "scan_report.json"
+
+SUSPICIOUS_EXTENSIONS = {
+    ".exe", ".dll", ".sys", ".scr", ".ps1", ".vbs", ".js", ".jse",
+    ".hta", ".bat", ".cmd", ".msi", ".msp", ".com", ".cpl",
+    ".docm", ".xlsm", ".pptm", ".lnk"
+}
+SUSPICIOUS_FILENAME_PATTERNS = [
+    r"^svchost\.exe$", r"^lsass\.exe$", r"^explorer\.exe$", r"^system32\.exe$",
+    r".*\\AppData\\Roaming\\.*", r".*\\AppData\\Local\\Temp\\.*",
+    r".*\\ProgramData\\.*", r".*\\Startup\\.*", r".*\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\.*"
+]
+USER_WRITABLE_HINTS = [
+    r"\\Users\\", r"\\AppData\\", r"\\Temp\\", r"\\ProgramData\\"
+]
+# ----------------------------------------
+
+def log(msg):
+    print(msg, flush=True)
+
+def file_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = [0]*256
+    for b in data:
+        counts[b] += 1
+    entropy = 0.0
+    length = len(data)
+    for c in counts:
+        if c == 0:
+            continue
+        p = c / length
+        entropy -= p * math.log2(p)
+    return entropy
+
+def is_binary_path_suspicious(path: str) -> bool:
+    path_lower = path.lower()
+    return any(h.lower() in path_lower for h in USER_WRITABLE_HINTS)
+
+def matches_suspicious_name(path: str) -> bool:
+    name = os.path.basename(path)
+    full = path.replace("/", "\\")
+    for pat in SUSPICIOUS_FILENAME_PATTERNS:
+        if re.search(pat, name, re.IGNORECASE) or re.search(pat, full, re.IGNORECASE):
+            return True
+    return False
+
+def hash_file(path: str, algo="sha256") -> str:
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def is_pe_file(path: str) -> bool:
+    if not pefile:
+        return False
+    try:
+        pe = pefile.PE(path, fast_load=True)
+        return True
+    except Exception:
+        return False
+
+def pe_basic_red_flags(path: str):
+    flags = []
+    if not pefile:
+        return flags
+    try:
+        pe = pefile.PE(path, fast_load=True)
+        # Heuristic: packed binaries often have very high entropy sections
+        pe.parse_data_directories()
+        entropies = []
+        for section in getattr(pe, 'sections', []):
+            data = section.get_data()
+            if data:
+                entropies.append(file_entropy(data))
+        if entropies and sum(e > 7.5 for e in entropies) >= 2:
+            flags.append("PE has multiple high-entropy sections (possible packing/obfuscation)")
+        # Heuristic: suspicious import patterns
+        suspicious_imports = {"VirtualAlloc", "VirtualProtect", "CreateRemoteThread", "IsDebuggerPresent"}
+        try:
+            imports = set()
+            if hasattr(pe, 'DIRECTORY_ENTRY_IMPORT'):
+                for entry in pe.DIRECTORY_ENTRY_IMPORT:
+                    for imp in entry.imports:
+                        if imp.name:
+                            imports.add(imp.name.decode(errors="ignore"))
+            if imports & suspicious_imports:
+                flags.append("PE imports process injection/anti-debug APIs")
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return flags
+
+def compile_yara_rules():
+    if not yara:
+        return None
+    rules_files = []
+    if not os.path.isdir(YARA_RULES_DIR):
+        return None
+    for root, _, files in os.walk(YARA_RULES_DIR):
+        for fn in files:
+            if fn.lower().endswith((".yar", ".yara")):
+                rules_files.append(os.path.join(root, fn))
+    if not rules_files:
+        return None
+    try:
+        # Compile as a namespace bundle
+        namespaces = {}
+        for i, rf in enumerate(rules_files):
+            namespaces[f"ns{i}"] = rf
+        return yara.compile(filepaths=namespaces)
+    except Exception as e:
+        log(f"[!] Failed to compile YARA rules: {e}")
+        return None
+
+def scan_file(path: str, yara_rules, report):
+    try:
+        size = os.path.getsize(path)
+    except Exception:
+        return
+    ext = os.path.splitext(path)[1].lower()
+    flags = []
+    severity = "low"
+
+    # Skip huge files unless they're obviously suspicious types
+    if size > MAX_FILE_SIZE_MB * 1024 * 1024 and ext not in SUSPICIOUS_EXTENSIONS:
+        return
+
+    # YARA signature hits
+    if yara_rules:
+        try:
+            matches = yara_rules.match(path=path)
+            if matches:
+                flags.append(f"YARA matched: {', '.join(m.rule for m in matches)}")
+                severity = "high"
+        except Exception:
+            pass
+
+    # Heuristics
+    if ext in SUSPICIOUS_EXTENSIONS:
+        flags.append(f"Suspicious extension: {ext}")
+        severity = max(severity, "medium", key=lambda s: ["low","medium","high"].index(s))
+
+    if matches_suspicious_name(path):
+        flags.append("Suspicious filename/path pattern")
+        severity = max(severity, "medium", key=lambda s: ["low","medium","high"].index(s))
+
+    # Entropy check (first 512KB)
+    try:
+        with open(path, "rb") as f:
+            sample = f.read(512 * 1024)
+        ent = file_entropy(sample)
+        if ent > 7.5 and ext in {".exe", ".dll", ".sys", ".js", ".jse", ".ps1"}:
+            flags.append(f"High entropy content ({ent:.2f})")
+            severity = max(severity, "medium", key=lambda s: ["low","medium","high"].index(s))
+    except Exception:
+        pass
+
+    # PE inspection
+    if ext in {".exe", ".dll", ".sys"} or is_pe_file(path):
+        pe_flags = pe_basic_red_flags(path)
+        if pe_flags:
+            flags.extend(pe_flags)
+            severity = max(severity, "high", key=lambda s: ["low","medium","high"].index(s))
+        if is_binary_path_suspicious(path):
+            flags.append("Executable located in user-writeable path")
+            severity = max(severity, "high", key=lambda s: ["low","medium","high"].index(s))
+
+    # Macro/script hints
+    if ext in {".docm", ".xlsm", ".pptm"}:
+        flags.append("Office macro-enabled file present")
+        severity = max(severity, "medium", key=lambda s: ["low","medium","high"].index(s))
+    if ext in {".ps1", ".vbs", ".js", ".jse", ".hta", ".bat", ".cmd"}:
+        flags.append("Potentially dangerous script file")
+        severity = max(severity, "medium", key=lambda s: ["low","medium","high"].index(s))
+
+    if not flags:
+        return
+
+    try:
+        sha256 = hash_file(path, "sha256")
+    except Exception:
+        sha256 = None
+
+    report.append({
+        "path": path,
+        "size": size,
+        "sha256": sha256,
+        "severity": severity,
+        "flags": flags
+    })
+
+def scan_autoruns(report):
+    if not winreg:
+        return
+    autorun_keys = [
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run"),
+    ]
+    for hive, subkey in autorun_keys:
+        try:
+            key = winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ)
+        except Exception:
+            continue
+        try:
+            i = 0
+            while True:
+                name, value, _ = winreg.EnumValue(key, i)
+                i += 1
+                entry = {"registry_path": f"{subkey}\\{name}", "value": value}
+                severity = "medium"
+                flags = ["Autorun entry present"]
+                value_lower = str(value).lower()
+                if any(h in value_lower for h in ["appdata", "programdata", "temp", "users\\"]):
+                    flags.append("Autorun points to user-writeable location")
+                    severity = "high"
+                if re.search(r"\.(js|jse|vbs|ps1|bat|cmd|hta)\b", value_lower):
+                    flags.append("Autorun invokes script file")
+                    severity = "high"
+                report.append({
+                    "autorun": entry,
+                    "severity": severity,
+                    "flags": flags
+                })
+        except OSError:
+            pass
+        finally:
+            try:
+                winreg.CloseKey(key)
+            except Exception:
+                pass
+
+def scan_processes(report):
+    if not psutil:
+        return
+    for proc in psutil.process_iter(attrs=["pid", "name", "exe", "username"]):
+        info = proc.info
+        exe = info.get("exe") or ""
+        flags = []
+        severity = "low"
+        if exe and is_binary_path_suspicious(exe):
+            flags.append("Process running from user-writeable path")
+            severity = "high"
+        if flags:
+            report.append({
+                "process": {"pid": info.get("pid"), "name": info.get("name"), "exe": exe, "user": info.get("username")},
+                "severity": severity,
+                "flags": flags
+            })
+
+def main():
+    start = time.time()
+    report = {
+        "meta": {
+            "started_at": datetime.utcnow().isoformat() + "Z",
+            "scan_roots": SCAN_ROOTS,
+            "yara_enabled": bool(yara),
+            "pe_enabled": bool(pefile),
+            "psutil_enabled": bool(psutil),
+        },
+        "findings": []
+    }
+
+    yara_rules = compile_yara_rules()
+    if yara and yara_rules:
+        log("[+] YARA rules loaded")
+    elif yara:
+        log("[!] YARA available but no rules found in 'rules/'")
+    else:
+        log("[!] YARA not available (pip install yara-python for signature scanning)")
+
+    # File system scan
+    for root in SCAN_ROOTS:
+        root = os.path.abspath(root)
+        if root in EXCLUDE_DIRS:
+            continue
+        log(f"[*] Scanning: {root}")
+        for dirpath, dirnames, filenames in os.walk(root):
+            # Exclusions
+            if any(dirpath.startswith(ex) for ex in EXCLUDE_DIRS):
+                continue
+            # Reduce traversal into massive system directories
+            dirnames[:] = [d for d in dirnames if os.path.join(dirpath, d) not in EXCLUDE_DIRS]
+            for fn in filenames:
+                path = os.path.join(dirpath, fn)
+                try:
+                    scan_file(path, yara_rules, report["findings"])
+                except Exception:
+                    continue
+
+    # Autoruns
+    log("[*] Checking autorun registry keys")
+    scan_autoruns(report["findings"])
+
+    # Processes
+    log("[*] Snapshotting processes (basic)")
+    scan_processes(report["findings"])
+
+    report["meta"]["duration_sec"] = round(time.time() - start, 2)
+    report["meta"]["total_findings"] = len(report["findings"])
+
+    with open(REPORT_PATH, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    log(f"[+] Scan complete. Findings: {report['meta']['total_findings']}. Report saved to {REPORT_PATH}")
+
+if __name__ == "__main__":
+    # Require Windows for registry keys; still runs on other OS but with fewer checks.
+    if os.name != "nt":
+        log("[!] This script is designed for Windows. Some checks will be skipped.")
+    main()
